@@ -1,21 +1,32 @@
 """SQLite access and read-snapshot migration for the WAL reclamation app.
 
-Two kinds of connections are used:
+Three kinds of connections are used:
 
 * Short-lived write connections (one per request) for inserting or correcting
   equipment readings.  They commit and close immediately.
-* Read connections held open by an open report page.  A report page starts a
-  read transaction and pins it.  The transaction / connection stays open
-  until the report is migrated (or abandoned), so SQLite cannot checkpoint
-  the WAL past it.  This is exactly the situation the on-call operator wants
-  to clear.
+* A single shared *read handle* per (report scope, data version).  A read
+  handle owns one connection with one long-lived read transaction that pins
+  the WAL frames it needs.  Several report pages opened against the same scope
+  while no write committed into that scope share the same handle, so opening
+  more reports does not add more long-lived read transactions.  Each report
+  keeps its own token/link; only the underlying transaction is pooled.
+* Connections to standalone snapshot files used after a report is migrated.
 
-Migrating a report copies every row visible to that pinned transaction into
-a standalone snapshot database (``<exports>/<token>.sqlite``), checks the
-copy, and only then commits/releases the original read transaction.  The
-report URL keeps working afterwards: pages are read from the snapshot file.
-If anything fails before finalisation, the temporary file is removed and the
-original read transaction is left untouched.
+Scope versions
+--------------
+The ``scope_versions`` table stores one monotonically increasing counter per
+report scope (``all`` and ``eq:<id>``).  Every committed write bumps the
+scopes whose rows it can affect.  A report pins the version that is current
+when it opens.  New reports opened after a write commits get a fresh handle
+(and therefore the new data), while already-open reports stay on the old
+handle and keep paging through the rows, row count and ordering as of open.
+Writes to other equipment only bump that equipment's scope, so a single
+equipment report keeps reusing its handle.
+
+Read handles are reference counted.  The last report using a handle releases
+it -- either by closing or by a *successful* migration.  A failed migration
+leaves the report (and the shared handle) untouched, and paging of every other
+report sharing that handle continues throughout.
 """
 
 from __future__ import annotations
@@ -35,8 +46,8 @@ TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 # Rows per report page.  Deliberately small so paging is exercised.
 PAGE_SIZE = 20
 
-# Default number of rows copied per batch during export.  The report lock is
-# only held for the duration of one batch, so page views keep being served
+# Default number of rows copied per batch during export.  The read handle is
+# only borrowed for the duration of one batch, so page views keep being served
 # while a migration is in progress.
 BATCH_SIZE = 200
 
@@ -63,6 +74,13 @@ CREATE INDEX IF NOT EXISTS idx_readings_equipment_taken
     ON readings (equipment_id, taken_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_readings_taken
     ON readings (taken_at DESC, id DESC);
+
+-- Per-scope commit counters.  A write commits the data change and the version
+-- bump together, so a report always sees a consistent (rows, version) pair.
+CREATE TABLE IF NOT EXISTS scope_versions (
+    scope   TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+);
 """
 
 SNAPSHOT_SCHEMA = """
@@ -74,8 +92,8 @@ CREATE TABLE IF NOT EXISTS snapshot_meta (
 CREATE TABLE IF NOT EXISTS snapshot_rows (
     position      INTEGER PRIMARY KEY,
     id            INTEGER NOT NULL,
-    code          TEXT    NOT NULL,
-    name          TEXT    NOT NULL,
+    code          TEXT NOT NULL,
+    name          TEXT NOT NULL,
     value         REAL    NOT NULL,
     unit          TEXT    NOT NULL,
     taken_at      TEXT    NOT NULL,
@@ -135,6 +153,85 @@ def normalise_timestamp(raw: str) -> str:
     return text
 
 
+def scope_for_equipment(equipment_id: int) -> str:
+    return f"eq:{int(equipment_id)}"
+
+
+class ReadHandle:
+    """One pinned read transaction shared by every report on the same key.
+
+    The key is ``(scope, version)``.  All borrowing sessions run their reads
+    through :meth:`execute_read`, which serialises access to the single
+    SQLite connection (SQLite connections are not safe for concurrent use).
+    The handle stays open until its reference count drops to zero.
+    """
+
+    def __init__(self, store: "Store", scope: str, handle_id: int):
+        self.store = store
+        self.scope = scope
+        self.version = 0
+        self.handle_id = handle_id
+        self.refcount = 0
+        self._lock = threading.RLock()
+        self.conn: sqlite3.Connection | None = None
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def open(self) -> None:
+        """Begin the read transaction and read the scope version atomically.
+
+        The version is read *inside* this transaction, so the pool key always
+        matches the rows this snapshot actually contains -- even if a write
+        commits while the report is being opened.
+        """
+        conn = self.store.connect()
+        try:
+            conn.execute("BEGIN")
+            # The first read establishes the snapshot; SQLite then pins the
+            # WAL frames this transaction needs.
+            conn.execute("SELECT COUNT(*) FROM equipment").fetchone()
+            self.version = self.store._scope_version(conn, self.scope)
+        except BaseException:
+            conn.close()
+            raise
+        self.conn = conn
+
+    def close(self) -> None:
+        """Commit the read transaction and close the connection. Idempotent."""
+        with self._lock:
+            conn, self.conn = self.conn, None
+            if conn is None:
+                return
+            try:
+                conn.execute("COMMIT")
+            except sqlite3.Error:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    @property
+    def closed(self) -> bool:
+        return self.conn is None
+
+    # -- reads -------------------------------------------------------------
+
+    def execute_read(self, fn):
+        """Run ``fn(conn)`` against the pinned connection, serialised.
+
+        Raises ``SessionGone`` if the handle has already been released.
+        """
+        with self._lock:
+            if self.conn is None:
+                raise SessionGone("共享读事务已释放")
+            return fn(self.conn)
+
+
 class Store:
     """Owns the database, the export directory and pinned report sessions."""
 
@@ -158,6 +255,9 @@ class Store:
         self.simulate_export_failure = bool(simulate_export_failure)
         self._lock = threading.RLock()
         self._sessions: dict[str, ReportSession] = {}
+        # Pool of pinned read transactions keyed by (scope, scope version).
+        self._handles: dict[tuple[str, int], ReadHandle] = {}
+        self._next_handle_id = 1
         # A long-lived idle connection mirrors a server process that keeps the
         # database open.  Without it SQLite would delete the WAL file as soon
         # as the last short-lived connection closes, making WAL growth
@@ -191,6 +291,17 @@ class Store:
             if str(mode).lower() != "wal":
                 raise RuntimeError(f"could not enable WAL journal mode (got {mode!r})")
             conn.executescript(SCHEMA)
+            # Every known scope starts at version 1 on a fresh database.
+            conn.execute(
+                "INSERT OR IGNORE INTO scope_versions(scope, version) "
+                "VALUES ('all', 1)"
+            )
+            for row in conn.execute("SELECT id FROM equipment"):
+                conn.execute(
+                    "INSERT OR IGNORE INTO scope_versions(scope, version) "
+                    "VALUES (?, 1)",
+                    (scope_for_equipment(row[0]),),
+                )
         finally:
             conn.close()
         with self._lock:
@@ -252,6 +363,17 @@ class Store:
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
+            # Seed data is the first committed content of every scope.
+            conn.execute(
+                "INSERT OR IGNORE INTO scope_versions(scope, version) "
+                "VALUES ('all', 1)"
+            )
+            for eq_id in ids:
+                conn.execute(
+                    "INSERT OR IGNORE INTO scope_versions(scope, version) "
+                    "VALUES (?, 1)",
+                    (scope_for_equipment(eq_id),),
+                )
             conn.execute("COMMIT")
         except BaseException:
             try:
@@ -261,6 +383,37 @@ class Store:
             raise
         finally:
             conn.close()
+
+    # -- scope versions ----------------------------------------------------
+
+    def _scopes_for_equipment(self, equipment_ids) -> list[str]:
+        scopes = ["all"]
+        for eq_id in dict.fromkeys(int(e) for e in equipment_ids):
+            scopes.append(scope_for_equipment(eq_id))
+        return scopes
+
+    def _scope_version(self, conn: sqlite3.Connection, scope: str) -> int:
+        row = conn.execute(
+            "SELECT version FROM scope_versions WHERE scope = ?", (scope,)
+        ).fetchone()
+        # A scope row is created at initialise/seed time; fall back to 1 for
+        # databases created before the version table existed.
+        return int(row[0]) if row is not None else 1
+
+    def _bump_versions_in_tx(
+        self, conn: sqlite3.Connection, equipment_ids
+    ) -> None:
+        """Increment scope versions inside the caller's open transaction.
+
+        The data change and the version increment commit together, so a report
+        can never observe the new rows while still reading the old version.
+        """
+        for scope in self._scopes_for_equipment(equipment_ids):
+            conn.execute(
+                "INSERT INTO scope_versions(scope, version) VALUES (?, 1) "
+                "ON CONFLICT(scope) DO UPDATE SET version = version + 1",
+                (scope,),
+            )
 
     # -- short-lived read / write operations -------------------------------
 
@@ -321,8 +474,9 @@ class Store:
                 (equipment_id, value, unit, taken_at, note, recorded_by, utcnow()),
             )
             new_id = int(cur.lastrowid)
+            # Version bump rides the same commit as the new reading.
+            self._bump_versions_in_tx(conn, [equipment_id])
             conn.execute("COMMIT")
-            return new_id
         except BaseException:
             try:
                 conn.execute("ROLLBACK")
@@ -331,6 +485,7 @@ class Store:
             raise
         finally:
             conn.close()
+        return new_id
 
     def correct_reading(
         self,
@@ -345,25 +500,28 @@ class Store:
         try:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
-                "SELECT value, unit, taken_at, note FROM readings WHERE id = ?",
+                "SELECT equipment_id, value, unit, taken_at, note "
+                "FROM readings WHERE id = ?",
                 (reading_id,),
             ).fetchone()
             if current is None:
                 conn.execute("ROLLBACK")
                 return False
+            equipment_id = int(current[0])
             new = (
-                current[0] if value is None else value,
-                current[1] if unit is None else unit,
-                current[2] if taken_at is None else taken_at,
-                current[3] if note is None else note,
+                current[1] if value is None else value,
+                current[2] if unit is None else unit,
+                current[3] if taken_at is None else taken_at,
+                current[4] if note is None else note,
             )
             conn.execute(
                 "UPDATE readings SET value = ?, unit = ?, taken_at = ?, note = ?, "
                 "corrected_at = ? WHERE id = ?",
                 (*new, utcnow(), reading_id),
             )
+            # Version bump rides the same commit as the correction.
+            self._bump_versions_in_tx(conn, [equipment_id])
             conn.execute("COMMIT")
-            return True
         except BaseException:
             try:
                 conn.execute("ROLLBACK")
@@ -372,6 +530,57 @@ class Store:
             raise
         finally:
             conn.close()
+        return True
+
+    def bulk_grow_readings(self, count: int) -> int:
+        """Demo helper: insert a batch of readings without checkpointing.
+
+        Returns the number of rows inserted.  The version bump is committed in
+        the same transaction as the data, so reports opened afterwards see the
+        new rows while already-open reports keep their old snapshot.
+        """
+        equipment = self.list_equipment()
+        if not equipment:
+            return 0
+        count = min(2000, max(1, int(count)))
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = utcnow()
+            rows = []
+            touched: list[int] = []
+            for i in range(count):
+                eq = equipment[i % len(equipment)]
+                touched.append(eq["id"])
+                rows.append(
+                    (
+                        eq["id"],
+                        round(20 + (i * 13 % 997) / 7.0, 2),
+                        "bar",
+                        now,
+                        "WAL 压测",
+                        "demo",
+                        now,
+                    )
+                )
+            conn.executemany(
+                "INSERT INTO readings "
+                "(equipment_id, value, unit, taken_at, note, recorded_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            # Version bump rides the same commit as the batch of readings.
+            self._bump_versions_in_tx(conn, touched)
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+        return count
 
     # -- WAL maintenance ---------------------------------------------------
 
@@ -397,10 +606,14 @@ class Store:
 
         SQLite reports ``(busy, log_frames, checkpointed_frames)``.  A busy
         result means some reader still pins frames, so the WAL cannot be
-        truncated yet.
+        truncated yet.  ``busy_timeout`` is forced to zero on this connection:
+        a truncate that cannot obtain the WAL locks because a read transaction
+        is active then returns busy immediately instead of waiting out the
+        default 5 s timeout on every maintenance request.
         """
         conn = self.connect()
         try:
+            conn.execute("PRAGMA busy_timeout = 0")
             busy, log_frames, checkpointed = conn.execute(
                 "PRAGMA wal_checkpoint(TRUNCATE)"
             ).fetchone()
@@ -416,6 +629,69 @@ class Store:
             "truncated": (not busy) and int(log_frames) == 0 and wal_bytes == 0,
         }
 
+    # -- shared read handle pool -------------------------------------------
+
+    def _acquire_read_handle(self, scope: str) -> ReadHandle:
+        """Return a shared handle for the scope's current snapshot.
+
+        The version probe and the handle lookup/creation both happen under the
+        pool lock.  A handle's transaction is opened while holding that lock,
+        so two reports opening the same scope while no write commits are
+        serialised onto the same key and share one transaction; a write that
+        commits in between bumps the version and forces a new handle.  Because
+        each handle reads its own version inside its own read transaction, the
+        pool key and the pinned snapshot can never disagree.
+        """
+        with self._lock:
+            probe = self.connect()
+            try:
+                version = self._scope_version(probe, scope)
+            finally:
+                probe.close()
+
+            handle = self._handles.get((scope, version))
+            if handle is not None and not handle.closed:
+                handle.refcount += 1
+                return handle
+
+            handle = ReadHandle(self, scope, self._next_handle_id)
+            self._next_handle_id += 1
+            try:
+                handle.open()
+            except BaseException:
+                # Never register a handle whose transaction failed to start.
+                raise
+            # Re-read the version from inside the new transaction: it is the
+            # authoritative key for the snapshot this handle actually pinned.
+            key = (scope, handle.version)
+            existing = self._handles.get(key)
+            if existing is not None and not existing.closed:
+                # Lost a race for the same snapshot: discard the duplicate and
+                # share the winner.
+                handle.close()
+                existing.refcount += 1
+                return existing
+            self._handles[key] = handle
+            handle.refcount += 1
+            return handle
+
+    def _release_read_handle(self, handle: ReadHandle) -> None:
+        """Drop one reference; the last reference closes the transaction."""
+        with self._lock:
+            handle.refcount -= 1
+            if handle.refcount > 0:
+                return
+            existing = self._handles.pop((handle.scope, handle.version), None)
+        # Close outside the pool lock so a slow SQLite COMMIT never blocks
+        # reports opening on other scopes/versions.
+        if existing is handle:
+            handle.close()
+
+    def read_handle_count(self) -> int:
+        """Number of read transactions actually pinned against the WAL."""
+        with self._lock:
+            return len(self._handles)
+
     # -- pinned report sessions --------------------------------------------
 
     def open_report(self, scope: str) -> "ReportSession":
@@ -428,11 +704,29 @@ class Store:
             equipment = self.get_equipment(equipment_id)
             if equipment is None:
                 raise ValueError("设备不存在")
+            scope_name = scope_for_equipment(equipment_id)
             title = f"{equipment['code']} {equipment['name']} · 设备读数"
         else:
+            scope_name = "all"
             title = "全部读数"
-        session = ReportSession(self, equipment_id=equipment_id, title=title)
-        session.begin()
+
+        # The handle reads the scope version inside its own read transaction,
+        # so the pinned snapshot and the pool key can never disagree.  Any
+        # write that commits afterwards bumps the version and therefore cannot
+        # join this report's shared transaction.
+        handle = self._acquire_read_handle(scope_name)
+        session = ReportSession(
+            self,
+            equipment_id=equipment_id,
+            scope=scope_name,
+            title=title,
+            handle=handle,
+        )
+        try:
+            session.begin()
+        except BaseException:
+            self._release_read_handle(handle)
+            raise
         with self._lock:
             self._sessions[session.token] = session
         return session
@@ -471,9 +765,8 @@ class Store:
         return [s.describe() for s in sessions]
 
     def open_pin_count(self) -> int:
-        with self._lock:
-            sessions = list(self._sessions.values())
-        return sum(1 for s in sessions if s.in_tx)
+        """Count of read transactions physically held open (the shared pool)."""
+        return self.read_handle_count()
 
     def close_all(self) -> None:
         with self._lock:
@@ -481,17 +774,22 @@ class Store:
             self._sessions.clear()
         for session in sessions:
             session.close()
+        with self._lock:
+            handles = list(self._handles.values())
+            self._handles.clear()
+        for handle in handles:
+            handle.close()
 
 
 class ReportSession:
-    """A pinned SQLite read transaction backing one open report page.
+    """One open report page, backed by a shared pinned read transaction.
 
-    The connection and its transaction stay open for the lifetime of the
-    session.  ``page()`` runs inside that same transaction, so every page
-    shows the same snapshot that existed when the report was opened.
-
-    One ``ReportSession`` may be used from several request threads; all
-    connection/file access is serialised by ``_lock``.
+    A session borrows a :class:`ReadHandle` for its whole pre-migration life.
+    Many sessions may borrow the same handle; each keeps its own token, title,
+    row count and link.  Reads and the migration copy go through the handle,
+    which serialises access to the underlying SQLite connection.  On close or
+    successful migration the session returns its reference; the read
+    transaction itself is only closed when the last borrower does so.
     """
 
     def __init__(
@@ -500,16 +798,18 @@ class ReportSession:
         *,
         equipment_id: int | None,
         title: str,
+        scope: str = "all",
         token: str | None = None,
         opened_at: str | None = None,
+        handle: ReadHandle | None = None,
     ):
         self.store = store
         self.equipment_id = equipment_id
+        self.scope = scope
         self.title = title
         self.token = token or uuid.uuid4().hex
         self.opened_at = opened_at or utcnow()
-        self.conn: sqlite3.Connection | None = None
-        self.in_tx = False
+        self.handle: ReadHandle | None = handle
         self.total_rows = 0
         self.snapshot_path: Path | None = None
         self.exported_at: str | None = None
@@ -522,23 +822,16 @@ class ReportSession:
 
     def begin(self) -> None:
         with self._lock:
-            if self.conn is not None or self.snapshot_path is not None:
+            if self.handle is None or self.snapshot_path is not None:
                 return
-            conn = self.store.connect()
-            try:
-                conn.execute("BEGIN")
-                # The first read establishes the snapshot; SQLite then pins
-                # the WAL frames this transaction needs.
-                self.total_rows = self._count(conn)
-                conn.execute("SELECT COUNT(*) FROM equipment").fetchone()
-            except BaseException:
-                conn.close()
-                raise
-            self.conn = conn
-            self.in_tx = True
+            # Pin the row count as of this snapshot; later writes never change it.
+            self.total_rows = self.handle.execute_read(
+                lambda conn: self._count(conn)
+            )
             self._closed = False
 
     def describe(self) -> dict:
+        handle = self.handle
         return {
             "token": self.token,
             "title": self.title,
@@ -549,32 +842,22 @@ class ReportSession:
             "snapshot_path": str(self.snapshot_path) if self.snapshot_path else None,
             "exported_at": self.exported_at,
             "migrating": self.migrating,
+            "scope": self.scope,
+            "handle_id": handle.handle_id if handle is not None else None,
+            "shared_refcount": handle.refcount if handle is not None else 0,
         }
 
     def close(self) -> None:
-        """Release the read transaction (if any).  Idempotent."""
+        """Return the borrowed read transaction.  Idempotent."""
         with self._lock:
             self._closed = True
-            self._release_tx_locked()
+            handle, self.handle = self.handle, None
+        if handle is not None:
+            self.store._release_read_handle(handle)
 
-    def _release_tx_locked(self) -> None:
-        conn, self.conn = self.conn, None
-        if conn is None:
-            return
-        try:
-            if self.in_tx:
-                conn.execute("COMMIT")
-        except sqlite3.Error:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-        finally:
-            self.in_tx = False
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+    @property
+    def in_tx(self) -> bool:
+        return self.handle is not None and not self.handle.closed
 
     @property
     def available(self) -> bool:
@@ -620,18 +903,23 @@ class ReportSession:
     def page(self, page_no: int) -> dict:
         """Return one page from the pinned snapshot.
 
-        Before migration rows come from the pinned transaction (so pages that
-        were never fetched still show data as of page open).  Afterwards they
-        come from the exported snapshot file.  The lock is held for the read
-        only, so paging and migration can interleave.
+        Before migration rows come from the shared pinned transaction (so
+        pages that were never fetched still show data as of report open).
+        Afterwards they come from the exported snapshot file.  The handle is
+        only borrowed for the read itself, so paging and migration of other
+        reports can interleave freely.
         """
         pages = max(1, (self.total_rows + PAGE_SIZE - 1) // PAGE_SIZE)
         page_no = min(max(1, int(page_no)), pages)
         offset = (page_no - 1) * PAGE_SIZE
         with self._lock:
-            if self.in_tx and self.conn is not None:
-                rows = self._select(self.conn, offset, PAGE_SIZE)
-            elif self.snapshot_path is not None:
+            handle = self.handle
+            snapshot_path = self.snapshot_path
+            if handle is not None:
+                rows = handle.execute_read(
+                    lambda conn: self._select(conn, offset, PAGE_SIZE)
+                )
+            elif snapshot_path is not None:
                 rows = self._read_snapshot(offset, PAGE_SIZE)
             else:
                 raise SessionGone(self.token)
@@ -664,15 +952,17 @@ class ReportSession:
     # -- migration ---------------------------------------------------------
 
     def migrate(self) -> Path:
-        """Copy this report's snapshot out and release the read transaction.
+        """Copy this report's snapshot out and release its read reference.
 
-        Raises ``MigrationError`` on any failure; in that case the original
-        read transaction and every page of the report stay usable.
+        Raises ``MigrationError`` on any failure; in that case the shared read
+        transaction (and every report borrowing it, including this one) stays
+        fully usable.
         """
         with self._lock:
             if self.snapshot_path is not None:
                 raise MigrationError("该报表的快照已经迁出")
-            if self.conn is None:
+            handle = self.handle
+            if handle is None:
                 raise MigrationError("报表会话已关闭，无法迁出")
             if self.migrating:
                 raise MigrationError("该报表正在迁出，请稍候")
@@ -689,7 +979,7 @@ class ReportSession:
             os.close(fd)
             tmp_path = Path(tmp_name)
 
-            exported = self._export_to(tmp_path)
+            exported = self._export_to(tmp_path, handle)
             if exported != self.total_rows:
                 raise MigrationError(
                     f"快照行数校验失败：导出 {exported} 行，预期 {self.total_rows} 行"
@@ -709,28 +999,37 @@ class ReportSession:
                 self.last_error = f"快照迁出失败，报表继续使用原读事务：{exc}"
             raise MigrationError(str(exc)) from exc
 
-        # Finalisation: switch to the snapshot, then release the pin.  Both
-        # happen under the lock so no page can observe a half-open state.
+        # Finalisation: switch to the snapshot, then return the read
+        # reference.  The shared transaction is only actually closed when this
+        # report was the last borrower.
         with self._lock:
             self.snapshot_path = final_path
             self.exported_at = utcnow()
-            self._release_tx_locked()
+            self.handle = None
             self.migrating = False
+        self.store._release_read_handle(handle)
         return final_path
 
-    def _export_to(self, path: Path) -> int:
+    def _export_to(self, path: Path, handle: ReadHandle) -> int:
         dst = sqlite3.connect(str(path), isolation_level=None)
         try:
             dst.executescript(SNAPSHOT_SCHEMA)
-            dst.execute("BEGIN")
             position = 0
             while True:
-                with self._lock:
-                    if self.conn is None:
+                # The handle is borrowed per batch: other reports sharing the
+                # transaction (and this report's own page views) are only
+                # blocked while one batch reads, never for the whole export.
+                def read_batch(conn):
+                    if handle.closed:
                         raise MigrationError("原读事务已释放，无法完成迁出")
-                    rows = self._select(self.conn, position, self.store.batch_size)
+                    return self._select(conn, position, self.store.batch_size)
+
+                rows = handle.execute_read(read_batch)
                 if not rows:
                     break
+                # One committed destination transaction per batch, so an
+                # interrupted export never leaves a half-open write tx.
+                dst.execute("BEGIN")
                 dst.executemany(
                     "INSERT INTO snapshot_rows "
                     "(position, id, code, name, value, unit, taken_at, note, "
@@ -753,7 +1052,6 @@ class ReportSession:
                     ],
                 )
                 dst.execute("COMMIT")
-                dst.execute("BEGIN")
                 position += len(rows)
                 if self.store.simulate_export_failure:
                     # Drill switch: fail after the first batch has landed.
@@ -762,19 +1060,19 @@ class ReportSession:
                     # Yield time so page views/writes can interleave, and so
                     # the in-progress state is visible in a local demo.
                     time.sleep(self.store.batch_delay)
-            dst.execute("COMMIT")
+            dst.execute("BEGIN")
             meta = {
                 "token": self.token,
                 "title": self.title,
                 "equipment_id": "" if self.equipment_id is None else str(self.equipment_id),
+                "scope": self.scope,
                 "opened_at": self.opened_at,
                 "exported_at": utcnow(),
                 "total_rows": str(position),
                 "source_db": str(self.store.db_path),
                 "app": "walreclaim",
-                "schema_version": "1",
+                "schema_version": "2",
             }
-            dst.execute("BEGIN")
             dst.executemany(
                 "INSERT OR REPLACE INTO snapshot_meta (key, value) VALUES (?, ?)",
                 list(meta.items()),
@@ -822,6 +1120,7 @@ class ReportSession:
         session = cls(
             store,
             equipment_id=int(equipment_id) if equipment_id else None,
+            scope=meta.get("scope") or "all",
             title=meta.get("title") or "已迁出报表",
             token=token,
             opened_at=meta.get("opened_at") or utcnow(),

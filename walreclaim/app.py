@@ -95,6 +95,7 @@ def create_app(store: Store | None = None) -> Flask:
             "wal_state": store.wal_state(),
             "live_pins": store.live_sessions(),
             "open_pins": store.open_pin_count(),
+            "open_report_count": len(store.live_sessions()),
             "page_size": PAGE_SIZE,
             "now_local": utcnow(),
         }
@@ -256,11 +257,21 @@ def create_app(store: Store | None = None) -> Flask:
         except ValueError as exc:
             flash(f"无法打开报表：{exc}", "error")
             return redirect(url_for("index") + "#reports")
-        flash(
-            f"报表已打开：{session.title}（{session.total_rows} 行）。"
-            "读事务已固定，报表打开期间 WAL 无法截断。",
-            "info",
-        )
+        description = session.describe()
+        if description["shared_refcount"] > 1:
+            flash(
+                f"报表已打开：{session.title}（{session.total_rows} 行）。"
+                f"复用同一范围的固定读事务（当前 {description['shared_refcount']} "
+                "份报表共用），没有新增读事务。",
+                "info",
+            )
+        else:
+            flash(
+                f"报表已打开：{session.title}（{session.total_rows} 行）。"
+                "已固定一个读事务，报表打开期间 WAL 无法截断；"
+                "同范围再打开的报表会共用它。",
+                "info",
+            )
         return redirect(url_for("report", token=session.token, page=1))
 
     @app.get("/report/<token>")
@@ -302,11 +313,13 @@ def create_app(store: Store | None = None) -> Flask:
             )
             return redirect(url_for("report", token=token, page=1))
 
-        # Migration succeeded.  The read transaction is already released;
-        # try to truncate the WAL and report the outcome on the page.
+        # Migration succeeded.  This report's read reference is returned; the
+        # shared transaction is only closed if it was the last borrower.
+        # Try to truncate the WAL and report the outcome on the page.
         wal = store.checkpoint_truncate()
         flash(
-            f"快照已迁出：{path.name}（{session.total_rows} 行），原读事务已释放。",
+            f"快照已迁出：{path.name}（{session.total_rows} 行），"
+            "该报表占用的读事务引用已释放；共用该事务的其他报表不受影响。",
             "success",
         )
         return redirect(
@@ -402,36 +415,10 @@ def create_app(store: Store | None = None) -> Flask:
         if not equipment:
             flash("没有设备，无法生成读数", "error")
             return redirect(url_for("maintenance"))
-        conn = store.connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            now = utcnow()
-            rows = []
-            for i in range(count):
-                eq = equipment[i % len(equipment)]
-                rows.append(
-                    (
-                        eq["id"],
-                        round(20 + (i * 13 % 997) / 7.0, 2),
-                        "bar",
-                        now,
-                        "WAL 压测",
-                        "demo",
-                        now,
-                    )
-                )
-            conn.executemany(
-                "INSERT INTO readings "
-                "(equipment_id, value, unit, taken_at, note, recorded_by, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                rows,
-            )
-            conn.execute("COMMIT")
-            wal_bytes = os.path.getsize(str(store.db_path) + "-wal")
-        finally:
-            conn.close()
+        inserted = store.bulk_grow_readings(count)
+        wal_bytes = os.path.getsize(str(store.db_path) + "-wal")
         flash(
-            f"已写入 {count} 条读数（未自动检查点），WAL 现在 "
+            f"已写入 {inserted} 条读数（未自动检查点），WAL 现在 "
             f"{wal_bytes} 字节。",
             "info",
         )

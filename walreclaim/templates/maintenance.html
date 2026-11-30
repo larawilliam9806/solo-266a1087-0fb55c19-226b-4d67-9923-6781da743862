@@ -9,9 +9,9 @@
     <span class="metric-hint">{{ wal_state.wal_bytes }} 字节</span>
   </div>
   <div class="metric">
-    <span class="metric-label">固定读事务</span>
+    <span class="metric-label">实际固定读事务</span>
     <strong>{{ open_pins }}</strong>
-    <span class="metric-hint">必须先迁出或关闭才能截断</span>
+    <span class="metric-hint">打开报表 {{ open_report_count }} 份 · 同范围共用事务</span>
   </div>
   <div class="metric">
     <span class="metric-label">主库文件</span>
@@ -51,6 +51,10 @@
 
 <section class="card">
   <h2>固定着 WAL 的报表</h2>
+  <p class="hint">
+    同一范围在没有新写入提交时打开的多份报表共用一个固定读事务；下表状态标注了
+    每份报表所属的事务编号与当前共用份数。最后一份报表关闭或成功迁出后，该事务才释放。
+  </p>
   {% if live_pins %}
   <table class="table compact">
     <thead><tr><th>报表</th><th>行数</th><th>打开时间</th><th>状态</th><th></th></tr></thead>
@@ -62,7 +66,11 @@
         <td>{{ s.opened_at }}</td>
         <td>
           {% if s.migrated %}<span class="badge ok">已迁出</span>
-          {% elif s.in_tx %}<span class="badge warn">固定读事务</span>
+          {% elif s.in_tx %}
+            <span class="badge warn">固定读事务 #{{ s.handle_id }}</span>
+            {% if s.shared_refcount > 1 %}
+            <span class="badge">共用 ×{{ s.shared_refcount }}</span>
+            {% endif %}
           {% else %}<span class="badge">已关闭</span>{% endif %}
         </td>
         <td class="actions">

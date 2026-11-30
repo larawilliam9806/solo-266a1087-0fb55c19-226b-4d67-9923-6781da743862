@@ -11,7 +11,7 @@
   <div class="metric">
     <span class="metric-label">固定读事务</span>
     <strong>{{ open_pins }}</strong>
-    <span class="metric-hint">报表打开期间会占住 WAL</span>
+    <span class="metric-hint">打开报表 {{ open_report_count }} 份 · 同范围共用</span>
   </div>
   <div class="metric">
     <span class="metric-label">已迁出快照</span>
@@ -87,7 +87,8 @@
     <h2>打开分页报表</h2>
     <p class="hint">
       打开报表会固定一个读事务，使 SQLite 无法截断它之后的 WAL。
-      把报表迁出后，原读事务即释放，而链接仍显示打开时的数据。
+      同一范围在没有新写入提交时打开的多份报表共用同一个读事务、各自保留链接；
+      把报表迁出后，它占用的事务引用即释放，链接仍显示打开时的数据。
     </p>
     <form method="post" action="{{ url_for('open_report') }}" class="row inline">
       <label class="grow">报表范围
@@ -115,7 +116,8 @@
             {% if s.migrated %}
               <span class="badge ok">已迁出</span>
             {% elif s.in_tx %}
-              <span class="badge warn">固定读事务</span>
+              <span class="badge warn">固定读事务 #{{ s.handle_id }}</span>
+              {% if s.shared_refcount > 1 %}<span class="badge">共用 ×{{ s.shared_refcount }}</span>{% endif %}
             {% else %}
               <span class="badge">已关闭</span>
             {% endif %}
